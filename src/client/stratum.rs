@@ -9,15 +9,17 @@ use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 
 mod ai;
+mod dev_fee;
 mod protocol;
 mod statum_codec;
 
 use ai::{AiRequest, InferenceGuard};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
+use dev_fee::{devfund_window, DevSession, SubmitRoute, SubmitRoutes, DRAIN_TIME, RETRY_DELAY, USER_ROUTE};
 
 use protocol::{difficulty_to_target, effective_target, nonce_range, MiningJob};
 
-use crate::client::stratum::statum_codec::{ErrorCode, MiningNotify, MiningSubmit, NewLineJsonCodecError, StratumLine};
+use crate::client::stratum::statum_codec::{ErrorCode, MiningSubmit, NewLineJsonCodecError, StratumLine};
 use crate::client::stratum::statum_codec::{
     MiningSubscribe, SetExtranonce, StratumCommand, StratumError, StratumLinePayload, StratumResult,
 };
@@ -89,7 +91,18 @@ pub struct ShareStats {
     pub stale: AtomicU64,
     pub low_diff: AtomicU64,
     pub duplicate: AtomicU64,
-    pub shares_pending: Mutex<HashMap<u32, String>>,
+    pub shares_pending: Mutex<HashMap<u32, (u64, String)>>,
+}
+
+impl ShareStats {
+    async fn take_pending_share(&self, id: u32, route_id: u64) -> Option<String> {
+        let mut pending = self.shares_pending.lock().await;
+        if pending.get(&id).is_some_and(|(route, _)| *route == route_id) {
+            pending.remove(&id).map(|(_, job)| job)
+        } else {
+            None
+        }
+    }
 }
 
 static SHARE_STATS: OnceLock<Arc<ShareStats>> = OnceLock::new();
@@ -129,10 +142,16 @@ pub struct StratumHandler {
     send_channel: Sender<StratumLine>,
     stream: Pin<Box<dyn Stream<Item = Result<StratumLine, NewLineJsonCodecError>>>>,
     miner_address: String,
+    pool_address: String,
     mine_when_not_synced: bool,
     devfund_address: Option<String>,
     devfund_percent: u16,
-    mining_dev: Option<bool>,
+    active_route: u64,
+    next_route: u64,
+    dev_session: Option<DevSession>,
+    dev_retry_at: Instant,
+    latest_user_block: Option<BlockSeed>,
+    submit_routes: SubmitRoutes,
     block_template_ctr: Arc<AtomicU16>,
 
     target_pool: Uint256,
@@ -184,17 +203,7 @@ impl Client for StratumHandler {
             .await?;
         id = Some(self.last_stratum_id.fetch_add(1, Ordering::SeqCst));
 
-        let pay_address = match &self.devfund_address {
-            Some(devfund_address) if self.block_template_ctr.load(Ordering::SeqCst) <= self.devfund_percent => {
-                self.mining_dev = Some(true);
-                info!("Mining to devfund");
-                devfund_address.clone()
-            }
-            _ => {
-                self.mining_dev = Some(false);
-                self.miner_address.clone()
-            }
-        };
+        let pay_address = self.miner_address.clone();
         self.send_channel
             .send(StratumLine {
                 id,
@@ -229,26 +238,85 @@ impl Client for StratumHandler {
         let mut maintenance = tokio::time::interval(Duration::from_secs(1));
         maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let wants_dev = devfund_window(self.block_template_ctr.load(Ordering::SeqCst), self.devfund_percent);
+            if wants_dev
+                && self.dev_session.is_none()
+                && self.devfund_address.is_some()
+                && !self.challenge_in_flight.load(Ordering::SeqCst)
+                && Instant::now() >= self.dev_retry_at
             {
-                if !self.challenge_in_flight.load(Ordering::SeqCst)
-                    && self.ai_response.lock().await.is_none()
-                    && ((!self.mining_dev.unwrap_or(true)
-                        && self.block_template_ctr.load(Ordering::SeqCst) <= self.devfund_percent)
-                        || (self.mining_dev.unwrap_or(false)
-                            && self.block_template_ctr.load(Ordering::SeqCst) > self.devfund_percent))
-                {
-                    return Ok(());
+                if let Err(error) = self.start_dev_session().await {
+                    warn!("Dev-fee connection failed: {}", error);
+                    self.dev_retry_at = Instant::now() + RETRY_DELAY;
                 }
+            } else if !wants_dev && self.dev_session.as_ref().is_some_and(|dev| dev.draining_until.is_none()) {
+                self.dev_session.as_mut().unwrap().draining_until = Some(Instant::now() + DRAIN_TIME);
+                self.resume_user(miner).await?;
             }
-            tokio::select! {
-                message = self.stream.try_next() => match message? {
+
+            enum Event {
+                User(Result<Option<StratumLine>, NewLineJsonCodecError>),
+                Dev(Result<Option<StratumLine>, NewLineJsonCodecError>),
+                Maintenance,
+            }
+            let event = tokio::select! {
+                message = self.stream.try_next() => Event::User(message),
+                message = async {
+                    match self.dev_session.as_mut() {
+                        Some(dev) => dev.stream.try_next().await,
+                        None => std::future::pending().await,
+                    }
+                } => Event::Dev(message),
+                _ = maintenance.tick() => Event::Maintenance,
+            };
+            match event {
+                Event::User(message) => match message? {
                     Some(msg) => {
                         self.last_activity = Instant::now();
                         self.handle_message(msg, miner).await?;
                     }
-                    None => return Err("Stratum connection closed".into()),
+                    None => return Err("User Stratum connection closed".into()),
                 },
-                _ = maintenance.tick() => self.maintain_keepalive().await?,
+                Event::Dev(message) => {
+                    let result = match message {
+                        Ok(Some(msg)) => {
+                            self.dev_session.as_mut().unwrap().handle_message(msg, &self.shares_stats).await
+                        }
+                        Ok(None) => Err("Dev-fee connection closed".into()),
+                        Err(error) => Err(error.into()),
+                    };
+                    match result {
+                        Ok(Some(block)) => {
+                            self.active_route = self.dev_session.as_ref().unwrap().route_id;
+                            if !self.challenge_in_flight.load(Ordering::SeqCst)
+                                && !keryx_miner::slm::loaded_model_ids().is_empty()
+                            {
+                                self.advance_counter();
+                                miner.process_block(Some(block)).await?;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            warn!("Dev-fee session ended: {}", error);
+                            self.close_dev_session().await;
+                            self.dev_retry_at = Instant::now() + RETRY_DELAY;
+                            self.resume_user(miner).await?;
+                        }
+                    }
+                }
+                Event::Maintenance => {
+                    self.maintain_keepalive().await?;
+                    if let Some(dev) = self.dev_session.as_ref() {
+                        if dev.draining_until.is_some_and(|until| Instant::now() >= until) {
+                            self.close_dev_session().await;
+                        } else if Instant::now().duration_since(dev.last_job_at) >= self.keepalive_timeout {
+                            warn!("Dev-fee job timed out");
+                            self.close_dev_session().await;
+                            self.dev_retry_at = Instant::now() + RETRY_DELAY;
+                            self.resume_user(miner).await?;
+                        }
+                    }
+                }
             }
         }
     }
@@ -269,7 +337,7 @@ impl StratumHandler {
         keepalive_timeout_seconds: u64,
     ) -> Result<Box<Self>, Error> {
         info!("Connecting to {}", address);
-        let socket = TcpStream::connect(address).await?;
+        let socket = TcpStream::connect(&address).await?;
 
         let client = Framed::new(socket, NewLineJsonCodec::new());
         let (send_channel, recv) = mpsc::channel::<StratumLine>(3);
@@ -282,9 +350,12 @@ impl StratumHandler {
         let current_task_slot: Arc<Mutex<Option<CurrentTask>>> = Arc::new(Mutex::new(None));
         let inference_cache: InferenceCache =
             Arc::new(Mutex::new(InferenceCacheInner { results: HashMap::new(), in_progress: HashSet::new() }));
+        let submit_routes = Arc::new(Mutex::new(HashMap::from([(
+            USER_ROUTE,
+            SubmitRoute { sender: send_channel.clone(), worker: miner_address.clone() },
+        )])));
         let (block_channel, block_handle) = Self::create_block_channel(
-            send_channel.clone(),
-            miner_address.clone(),
+            submit_routes.clone(),
             last_stratum_id.clone(),
             share_state.clone(),
             Arc::clone(&current_task_slot),
@@ -296,6 +367,7 @@ impl StratumHandler {
             stream: Box::pin(stream),
             send_channel,
             miner_address,
+            pool_address: address,
             mine_when_not_synced,
             devfund_address: None,
             devfund_percent: 0,
@@ -312,7 +384,12 @@ impl StratumHandler {
             keepalive_timeout: Duration::from_secs(keepalive_timeout_seconds.max(1)),
             keepalive_pending: None,
             last_activity: Instant::now(),
-            mining_dev: None,
+            active_route: USER_ROUTE,
+            next_route: USER_ROUTE + 1,
+            dev_session: None,
+            dev_retry_at: Instant::now(),
+            latest_user_block: None,
+            submit_routes,
             block_channel,
             block_handle,
             ipfs_url,
@@ -323,8 +400,7 @@ impl StratumHandler {
     }
 
     fn create_block_channel(
-        send_channel: Sender<StratumLine>,
-        miner_address: String,
+        submit_routes: SubmitRoutes,
         last_stratum_id: Arc<AtomicU32>,
         share_stats: Arc<ShareStats>,
         current_task_slot: Arc<Mutex<Option<CurrentTask>>>,
@@ -335,17 +411,22 @@ impl StratumHandler {
         let handle = tokio::spawn(async move {
             let mut recv_stream = ReceiverStream::new(recv);
             while let Some(seed) = recv_stream.next().await {
-                let (nonce, job_id, pom_proof) = match seed {
-                    BlockSeed::PartialBlock { nonce, id, pom_proof, .. } => (nonce, id, pom_proof),
+                let (route_id, nonce, job_id, pom_proof) = match seed {
+                    BlockSeed::PartialBlock { route_id, nonce, id, pom_proof, .. } => (route_id, nonce, id, pom_proof),
                     BlockSeed::FullBlock { .. } => unreachable!(),
                 };
+                let Some(route) = submit_routes.lock().await.get(&route_id).cloned() else {
+                    continue;
+                };
                 let msg_id = last_stratum_id.fetch_add(1, Ordering::SeqCst);
-                share_stats.shares_pending.lock().await.insert(msg_id, job_id.clone());
+                share_stats.shares_pending.lock().await.insert(msg_id, (route_id, job_id.clone()));
                 let nonce_hex = format!("{:016x}", nonce);
                 let opoi_tag = keryx_inference::tag_fixed(nonce);
 
                 // Phase 2: check inference cache for the current job's task
-                let cid_opt = {
+                let cid_opt = if route_id != USER_ROUTE {
+                    None
+                } else {
                     let task_guard = current_task_slot.lock().await;
                     if let Some(ref ct) = *task_guard {
                         if ct.job_id == job_id && !ct.task.stable_id.is_empty() {
@@ -364,7 +445,7 @@ impl StratumHandler {
                         id: Some(msg_id),
                         payload: StratumLinePayload::StratumCommand(StratumCommand::MiningSubmit(
                             MiningSubmit::MiningSubmitWithPom((
-                                miner_address.clone(),
+                                route.worker.clone(),
                                 job_id,
                                 nonce_hex,
                                 opoi_tag,
@@ -380,13 +461,7 @@ impl StratumHandler {
                     StratumLine {
                         id: Some(msg_id),
                         payload: StratumLinePayload::StratumCommand(StratumCommand::MiningSubmit(
-                            MiningSubmit::MiningSubmitWithCID((
-                                miner_address.clone(),
-                                job_id,
-                                nonce_hex,
-                                opoi_tag,
-                                cid,
-                            )),
+                            MiningSubmit::MiningSubmitWithCID((route.worker.clone(), job_id, nonce_hex, opoi_tag, cid)),
                         )),
                         jsonrpc: None,
                         error: None,
@@ -395,16 +470,16 @@ impl StratumHandler {
                     StratumLine {
                         id: Some(msg_id),
                         payload: StratumLinePayload::StratumCommand(StratumCommand::MiningSubmit(
-                            MiningSubmit::MiningSubmitWithTag((miner_address.clone(), job_id, nonce_hex, opoi_tag)),
+                            MiningSubmit::MiningSubmitWithTag((route.worker.clone(), job_id, nonce_hex, opoi_tag)),
                         )),
                         jsonrpc: None,
                         error: None,
                     }
                 };
 
-                if send_channel.send(line).await.is_err() {
+                if route.sender.send(line).await.is_err() {
                     share_stats.shares_pending.lock().await.remove(&msg_id);
-                    break;
+                    continue;
                 }
             }
         });
@@ -440,10 +515,8 @@ impl StratumHandler {
                             StratumResult::Plain(Some(true)) | StratumResult::Eth((true, _)) => {
                                 if let Some(_jobid) = self
                                     .shares_stats
-                                    .shares_pending
-                                    .lock()
+                                    .take_pending_share(id.expect("We checked id is not none"), USER_ROUTE)
                                     .await
-                                    .remove(&id.expect("We checked id is not none"))
                                 {
                                     self.shares_stats.accepted.fetch_add(1, Ordering::SeqCst);
                                     info!("Share accepted");
@@ -474,37 +547,43 @@ impl StratumHandler {
                         StratumCommand::MiningSetDifficulty((ref difficulty,)) => self.set_difficulty(difficulty),
                         StratumCommand::MiningNotify(notify) => {
                             let job = MiningJob::try_from(notify)?;
-                            self.block_template_ctr
-                                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some((v + 1) % 10_000))
-                                .unwrap();
+                            if self.active_route == USER_ROUTE
+                                && !self.dev_session.as_ref().is_some_and(|dev| dev.draining_until.is_none())
+                                && !self.challenge_in_flight.load(Ordering::SeqCst)
+                            {
+                                self.advance_counter();
+                            }
+                            let block = PartialBlock {
+                                route_id: USER_ROUTE,
+                                id: job.id.clone(),
+                                header_hash: job.header_hash,
+                                timestamp: job.timestamp,
+                                daa_score: job.daa_score,
+                                nonce: 0,
+                                target: effective_target(self.target_pool, job.block_bits)?,
+                                nonce_mask: self.nonce_mask,
+                                nonce_fixed: self.nonce_fixed,
+                                hash: None,
+                                pom_proof: Vec::new(),
+                            };
+                            self.latest_user_block = Some(block.clone());
                             if keryx_miner::slm::loaded_model_ids().is_empty() {
                                 return miner.process_block(None).await;
                             }
-                            let target = effective_target(self.target_pool, job.block_bits)?;
                             if self.challenge_in_flight.load(Ordering::SeqCst) {
-                                return miner.process_block(None).await;
+                                return Ok(());
                             }
                             if let Some(task_json) = job.task_json {
-                                if self.handle_ai_task(job.id.clone(), task_json, miner).await {
+                                if self.handle_ai_task(job.id, task_json, miner).await {
                                     return Ok(());
                                 }
                             } else {
                                 *self.current_task_slot.lock().await = None;
                             }
-                            miner
-                                .process_block(Some(PartialBlock {
-                                    id: job.id,
-                                    header_hash: job.header_hash,
-                                    timestamp: job.timestamp,
-                                    daa_score: job.daa_score,
-                                    nonce: 0,
-                                    target,
-                                    nonce_mask: self.nonce_mask,
-                                    nonce_fixed: self.nonce_fixed,
-                                    hash: None,
-                                    pom_proof: Vec::new(),
-                                }))
-                                .await
+                            if self.active_route == USER_ROUTE {
+                                miner.process_block(Some(block)).await?;
+                            }
+                            Ok(())
                         }
                         StratumCommand::MiningAiRequest(fields) => {
                             self.handle_ai_request(fields, miner).await;
@@ -525,7 +604,7 @@ impl StratumHandler {
                 error: Some(StratumError(code, error, _)),
                 ..
             } => {
-                let Some(jobid) = self.shares_stats.shares_pending.lock().await.remove(&id) else {
+                let Some(jobid) = self.shares_stats.take_pending_share(id, USER_ROUTE).await else {
                     return Err(format!("Stratum request {} rejected: {}", id, error).into());
                 };
                 match code {
@@ -563,6 +642,42 @@ impl StratumHandler {
                 }
             }
             _ => Err(format!("Unhandled stratum response: {:?}", msg).into()),
+        }
+    }
+
+    fn advance_counter(&self) {
+        self.block_template_ctr.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some((v + 1) % 10_000)).ok();
+    }
+
+    async fn start_dev_session(&mut self) -> Result<(), Error> {
+        if self.dev_session.is_some() {
+            return Ok(());
+        }
+        let Some(worker) = self.devfund_address.clone() else {
+            return Ok(());
+        };
+        let route = self.next_route;
+        self.next_route = self.next_route.checked_add(1).ok_or("Stratum route id overflow")?;
+        let dev = DevSession::connect(&self.pool_address, &worker, route, &self.last_stratum_id).await?;
+        self.submit_routes.lock().await.insert(route, SubmitRoute { sender: dev.sender.clone(), worker });
+        self.dev_session = Some(dev);
+        info!("Dev-fee connection opened");
+        Ok(())
+    }
+
+    async fn close_dev_session(&mut self) {
+        if let Some(dev) = self.dev_session.take() {
+            self.submit_routes.lock().await.remove(&dev.route_id);
+            self.shares_stats.shares_pending.lock().await.retain(|_, (route, _)| *route != dev.route_id);
+        }
+    }
+
+    async fn resume_user(&mut self, miner: &mut MinerManager) -> Result<(), Error> {
+        self.active_route = USER_ROUTE;
+        if self.challenge_in_flight.load(Ordering::SeqCst) {
+            miner.process_block(None).await
+        } else {
+            miner.process_block(self.latest_user_block.clone()).await
         }
     }
 

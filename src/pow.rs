@@ -30,6 +30,7 @@ pub enum BlockSeed {
         device_id: String,
     },
     PartialBlock {
+        route_id: u64,
         id: String,
         header_hash: [u64; 4],
         timestamp: u64,
