@@ -139,6 +139,12 @@ pub struct Opt {
     #[clap(long = "devfund-percent", help = "The percentage of blocks to send to the devfund (minimum 2%)", default_value = "2", parse(try_from_str = parse_devfund_percent))]
     pub devfund_percent: u16,
 
+    #[clap(long, default_value = "30", help = "Idle interval before a Stratum keepalive")]
+    pub stratum_keepalive_seconds: u64,
+
+    #[clap(long, default_value = "120", help = "Stratum keepalive response timeout in seconds")]
+    pub stratum_keepalive_timeout_seconds: u64,
+
     #[clap(short, long, help = "Keryxd port [default: Mainnet = 22110, Testnet = 22210]")]
     port: Option<u16>,
 

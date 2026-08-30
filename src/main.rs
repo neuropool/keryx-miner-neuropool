@@ -573,6 +573,8 @@ async fn get_client(
     escrow_cert: Option<String>,
     chain_daa: Option<u64>,
     ipfs_url: String,
+    keepalive_seconds: u64,
+    keepalive_timeout_seconds: u64,
 ) -> Result<Box<dyn Client + 'static>, Error> {
     if keryxd_address.starts_with("stratum+tcp://") {
         let (_schema, address) = keryxd_address.split_once("://").unwrap();
@@ -582,6 +584,8 @@ async fn get_client(
             mine_when_not_synced,
             Some(block_template_ctr.clone()),
             ipfs_url.clone(),
+            keepalive_seconds,
+            keepalive_timeout_seconds,
         )
         .await?)
     } else if keryxd_address.starts_with("grpc://") {
@@ -688,6 +692,8 @@ async fn client_main(
         escrow_cert,
         chain_daa,
         opt.ipfs_url.clone(),
+        opt.stratum_keepalive_seconds,
+        opt.stratum_keepalive_timeout_seconds,
     )
     .await?;
 
