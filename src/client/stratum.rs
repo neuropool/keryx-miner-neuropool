@@ -2,7 +2,7 @@ use futures::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{Display, Formatter};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
@@ -24,7 +24,6 @@ use crate::{miner::MinerManager, Error, Uint256};
 use async_trait::async_trait;
 use futures_util::TryStreamExt;
 use log::{error, info, warn};
-use rand::{thread_rng, RngCore};
 use statum_codec::NewLineJsonCodec;
 use std::sync::OnceLock;
 use tokio::sync::mpsc::{self, Sender};
@@ -78,6 +77,7 @@ struct InferenceCacheInner {
 type InferenceCache = Arc<Mutex<InferenceCacheInner>>;
 
 type BlockHandle = JoinHandle<()>;
+type PendingShares = Arc<Mutex<HashMap<u32, String>>>;
 
 #[derive(Default)]
 pub struct ShareStats {
@@ -85,7 +85,6 @@ pub struct ShareStats {
     pub stale: AtomicU64,
     pub low_diff: AtomicU64,
     pub duplicate: AtomicU64,
-    pub shares_pending: Mutex<HashMap<u32, String>>,
 }
 
 static SHARE_STATS: OnceLock<Arc<ShareStats>> = OnceLock::new();
@@ -94,7 +93,7 @@ impl Display for ShareStats {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "Shares: {}{}{}{}Pending: {}",
+            "Shares: {}{}{}{}",
             match self.accepted.load(Ordering::SeqCst) {
                 0 => "".to_string(),
                 v => format!("Accepted: {} ", v),
@@ -111,7 +110,6 @@ impl Display for ShareStats {
                 0 => "".to_string(),
                 v => format!("Duplicate: {} ", v),
             },
-            self.shares_pending.try_lock().map(|pending| pending.len()).unwrap_or(0)
         )
     }
 }
@@ -126,10 +124,6 @@ pub struct StratumHandler {
     stream: Pin<Box<dyn Stream<Item = Result<StratumLine, NewLineJsonCodecError>>>>,
     miner_address: String,
     mine_when_not_synced: bool,
-    devfund_address: Option<String>,
-    devfund_percent: u16,
-    mining_dev: Option<bool>,
-    block_template_ctr: Arc<AtomicU16>,
 
     target_pool: Uint256,
     nonce_mask: u64,
@@ -138,6 +132,7 @@ pub struct StratumHandler {
     last_stratum_id: Arc<AtomicU32>,
 
     shares_stats: Arc<ShareStats>,
+    shares_pending: PendingShares,
     keepalive_interval: Duration,
     keepalive_timeout: Duration,
     keepalive_pending: Option<(u32, Instant)>,
@@ -157,11 +152,6 @@ pub struct StratumHandler {
 
 #[async_trait(?Send)]
 impl Client for StratumHandler {
-    fn add_devfund(&mut self, address: String, percent: u16) {
-        self.devfund_address = Some(address);
-        self.devfund_percent = percent;
-    }
-
     async fn register(&mut self) -> Result<(), Error> {
         let mut id = { Some(self.last_stratum_id.fetch_add(1, Ordering::SeqCst)) };
         self.send_channel
@@ -179,17 +169,7 @@ impl Client for StratumHandler {
             .await?;
         id = Some(self.last_stratum_id.fetch_add(1, Ordering::SeqCst));
 
-        let pay_address = match &self.devfund_address {
-            Some(devfund_address) if self.block_template_ctr.load(Ordering::SeqCst) <= self.devfund_percent => {
-                self.mining_dev = Some(true);
-                info!("Mining to devfund");
-                devfund_address.clone()
-            }
-            _ => {
-                self.mining_dev = Some(false);
-                self.miner_address.clone()
-            }
-        };
+        let pay_address = self.miner_address.clone();
         self.send_channel
             .send(StratumLine {
                 id,
@@ -224,16 +204,11 @@ impl Client for StratumHandler {
         let mut maintenance = tokio::time::interval(Duration::from_secs(1));
         maintenance.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
-            {
-                if (!self.mining_dev.unwrap_or(true)
-                    && self.block_template_ctr.load(Ordering::SeqCst) <= self.devfund_percent)
-                    || (self.mining_dev.unwrap_or(false)
-                        && self.block_template_ctr.load(Ordering::SeqCst) > self.devfund_percent)
-                {
-                    return Ok(());
-                }
-            }
             tokio::select! {
+                result = &mut self.write_handle => {
+                    result??;
+                    return Err("Stratum writer closed".into());
+                },
                 message = self.stream.try_next() => match message? {
                     Some(msg) => {
                         self.last_activity = Instant::now();
@@ -256,13 +231,12 @@ impl StratumHandler {
         address: String,
         miner_address: String,
         mine_when_not_synced: bool,
-        block_template_ctr: Option<Arc<AtomicU16>>,
         ipfs_url: String,
         keepalive_seconds: u64,
         keepalive_timeout_seconds: u64,
     ) -> Result<Box<Self>, Error> {
         info!("Connecting to {}", address);
-        let socket = TcpStream::connect(address).await?;
+        let socket = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address)).await??;
 
         let client = Framed::new(socket, NewLineJsonCodec::new());
         let (send_channel, recv) = mpsc::channel::<StratumLine>(3);
@@ -270,7 +244,7 @@ impl StratumHandler {
         let write_handle = tokio::spawn(async move { ReceiverStream::new(recv).map(Ok).forward(sink).await });
 
         let share_state = SHARE_STATS.get_or_init(|| Arc::new(ShareStats::default())).clone();
-        share_state.shares_pending.lock().await.clear();
+        let shares_pending = Arc::new(Mutex::new(HashMap::new()));
         let last_stratum_id = Arc::new(AtomicU32::new(0));
         let current_task_slot: Arc<Mutex<Option<CurrentTask>>> = Arc::new(Mutex::new(None));
         let inference_cache: InferenceCache =
@@ -279,32 +253,28 @@ impl StratumHandler {
             send_channel.clone(),
             miner_address.clone(),
             last_stratum_id.clone(),
-            share_state.clone(),
+            shares_pending.clone(),
             Arc::clone(&current_task_slot),
             Arc::clone(&inference_cache),
         );
         Ok(Box::new(Self {
-            log_handler: task::spawn(Self::log_shares(share_state.clone())),
+            log_handler: task::spawn(Self::log_shares(share_state.clone(), shares_pending.clone())),
             write_handle,
             stream: Box::pin(stream),
             send_channel,
             miner_address,
             mine_when_not_synced,
-            devfund_address: None,
-            devfund_percent: 0,
-            block_template_ctr: block_template_ctr
-                .unwrap_or_else(|| Arc::new(AtomicU16::new((thread_rng().next_u64() % 10_000u64) as u16))),
             target_pool: Default::default(),
             nonce_mask: u64::MAX, // full nonce space until set_extranonce assigns a sub-range
             nonce_fixed: 0,
             extranonce: None,
             last_stratum_id,
             shares_stats: share_state,
+            shares_pending,
             keepalive_interval: Duration::from_secs(keepalive_seconds.max(1)),
             keepalive_timeout: Duration::from_secs(keepalive_timeout_seconds.max(1)),
             keepalive_pending: None,
             last_activity: Instant::now(),
-            mining_dev: None,
             block_channel,
             block_handle,
             ipfs_url,
@@ -318,7 +288,7 @@ impl StratumHandler {
         send_channel: Sender<StratumLine>,
         miner_address: String,
         last_stratum_id: Arc<AtomicU32>,
-        share_stats: Arc<ShareStats>,
+        shares_pending: PendingShares,
         current_task_slot: Arc<Mutex<Option<CurrentTask>>>,
         inference_cache: InferenceCache,
     ) -> (Sender<BlockSeed>, BlockHandle) {
@@ -332,7 +302,7 @@ impl StratumHandler {
                     BlockSeed::FullBlock { .. } => unreachable!(),
                 };
                 let msg_id = last_stratum_id.fetch_add(1, Ordering::SeqCst);
-                share_stats.shares_pending.lock().await.insert(msg_id, job_id.clone());
+                shares_pending.lock().await.insert(msg_id, job_id.clone());
                 let nonce_hex = format!("{:016x}", nonce);
                 let opoi_tag = keryx_inference::tag_fixed(nonce);
 
@@ -395,7 +365,7 @@ impl StratumHandler {
                 };
 
                 if send_channel.send(line).await.is_err() {
-                    share_stats.shares_pending.lock().await.remove(&msg_id);
+                    shares_pending.lock().await.remove(&msg_id);
                     break;
                 }
             }
@@ -418,7 +388,6 @@ impl StratumHandler {
                         match result {
                             StratumResult::Plain(Some(true)) | StratumResult::Eth((true, _)) => {
                                 if let Some(_jobid) = self
-                                    .shares_stats
                                     .shares_pending
                                     .lock()
                                     .await
@@ -453,9 +422,6 @@ impl StratumHandler {
                         StratumCommand::MiningSetDifficulty((ref difficulty,)) => self.set_difficulty(difficulty),
                         StratumCommand::MiningNotify(notify) => {
                             let job = MiningJob::try_from(notify)?;
-                            self.block_template_ctr
-                                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| Some((v + 1) % 10_000))
-                                .unwrap();
                             if keryx_miner::slm::loaded_model_ids().is_empty() {
                                 return miner.process_block(None).await;
                             }
@@ -497,7 +463,7 @@ impl StratumHandler {
                 error: Some(StratumError(code, error, _)),
                 ..
             } => {
-                let Some(jobid) = self.shares_stats.shares_pending.lock().await.remove(&id) else {
+                let Some(jobid) = self.shares_pending.lock().await.remove(&id) else {
                     return Err(format!("Stratum request {} rejected: {}", id, error).into());
                 };
                 match code {
@@ -573,13 +539,14 @@ impl StratumHandler {
         Ok(())
     }
 
-    async fn log_shares(shares_info: Arc<ShareStats>) {
+    async fn log_shares(shares_info: Arc<ShareStats>, shares_pending: PendingShares) {
         let mut ticker = tokio::time::interval(LOG_RATE);
         ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut _last_instant = ticker.tick().await;
         loop {
             let _now = ticker.tick().await;
-            info!("{}", shares_info)
+            let pending_count = shares_pending.lock().await.len();
+            info!("{}Pending: {}", shares_info, pending_count)
         }
     }
 
